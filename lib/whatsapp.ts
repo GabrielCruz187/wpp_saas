@@ -1,6 +1,6 @@
 import { db } from "./database"
 import type { Message } from "./types"
-import { autoResponseEngine } from "./auto-response-engine" // Import auto-response engine
+import { autoResponseEngine } from "./auto-response-engine"
 
 export interface WhatsAppConfig {
   phoneNumberId: string
@@ -63,11 +63,26 @@ export class WhatsAppService {
     return WhatsAppService.instance
   }
 
-  // Configure WhatsApp Business API
-  configure(config: WhatsAppConfig): void {
-    this.config = config
+  // Configure WhatsApp Business API with environment variables
+  configure(): void {
+    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
+    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
+    const webhookToken = process.env.WHATSAPP_VERIFY_TOKEN
+    const businessAccountId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
+
+    if (!phoneNumberId || !accessToken || !webhookToken) {
+      console.error("[WhatsApp] Missing required environment variables")
+      return
+    }
+
+    this.config = {
+      phoneNumberId,
+      accessToken,
+      webhookToken,
+      businessAccountId: businessAccountId || "",
+    }
     this.connected = true
-    console.log("[v0] WhatsApp configured with:", { phoneNumberId: config.phoneNumberId })
+    console.log("[WhatsApp] Configured successfully")
   }
 
   // Check if WhatsApp is connected
@@ -80,26 +95,50 @@ export class WhatsAppService {
     return this.config
   }
 
-  // Send a text message (simulated)
+  // Send a text message via WhatsApp Business API
   async sendMessage(
     to: string,
     message: string,
     userId: string,
   ): Promise<{ success: boolean; messageId?: string; error?: string }> {
-    if (!this.isConnected()) {
+    if (!this.isConnected() || !this.config) {
       return { success: false, error: "WhatsApp não está configurado" }
     }
 
     try {
-      // Simulate API call delay
-      await new Promise((resolve) => setTimeout(resolve, 1000))
+      // Call WhatsApp Business API
+      const response = await fetch(`https://graph.facebook.com/v18.0/${this.config.phoneNumberId}/messages`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.config.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          to: to.replace(/\D/g, ""), // Remove non-digits
+          type: "text",
+          text: {
+            body: message,
+          },
+        }),
+      })
 
-      // In a real implementation, this would call the WhatsApp Business API
-      const messageId = `wamid.${Date.now()}_${Math.random().toString(36).substring(7)}`
+      const data = await response.json()
+
+      if (!response.ok) {
+        console.error("[WhatsApp] API Error:", data)
+        return {
+          success: false,
+          error: data.error?.message || "Erro ao enviar mensagem",
+        }
+      }
+
+      const messageId = data.messages[0].id
 
       // Save message to database
+      const contactId = await this.getOrCreateContact(to, userId)
       const newMessage: Omit<Message, "id" | "timestamp"> = {
-        contactId: await this.getOrCreateContact(to, userId),
+        contactId,
         userId,
         content: message,
         type: "outgoing",
@@ -108,19 +147,15 @@ export class WhatsAppService {
 
       await db.createMessage(newMessage)
 
-      // Simulate message status updates
-      setTimeout(() => this.updateMessageStatus(messageId, "delivered"), 2000)
-      setTimeout(() => this.updateMessageStatus(messageId, "read"), 5000)
-
-      console.log("[v0] Message sent:", { to, message, messageId })
+      console.log("[WhatsApp] Message sent successfully:", { to, messageId })
       return { success: true, messageId }
     } catch (error) {
-      console.error("[v0] Error sending message:", error)
+      console.error("[WhatsApp] Error sending message:", error)
       return { success: false, error: "Erro ao enviar mensagem" }
     }
   }
 
-  // Send bulk messages (simulated)
+  // Send bulk messages
   async sendBulkMessages(
     contacts: string[],
     message: string,
@@ -134,22 +169,40 @@ export class WhatsAppService {
     let failed = 0
 
     for (const contact of contacts) {
-      const result = await this.sendMessage(contact, message, userId)
-      if (result.success) {
-        sent++
-      } else {
+      try {
+        const result = await this.sendMessage(contact, message, userId)
+        if (result.success) {
+          sent++
+        } else {
+          failed++
+        }
+        // Add delay to respect rate limits (1000 messages per second max)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      } catch (error) {
         failed++
+        console.error("[WhatsApp] Bulk send error for contact:", contact, error)
       }
-      // Add delay between messages to avoid rate limiting
-      await new Promise((resolve) => setTimeout(resolve, 500))
     }
 
     return { success: true, sent, failed }
   }
 
-  // Process incoming webhook (simulated)
+  // Verify webhook token
+  verifyWebhook(token: string, challenge: string): string | null {
+    if (!this.config) {
+      return null
+    }
+
+    if (token === this.config.webhookToken) {
+      return challenge
+    }
+
+    return null
+  }
+
+  // Process incoming webhook from WhatsApp
   async processWebhook(payload: WhatsAppWebhookPayload, userId: string): Promise<void> {
-    console.log("[v0] Processing webhook:", payload)
+    console.log("[WhatsApp] Processing webhook:", JSON.stringify(payload, null, 2))
 
     for (const entry of payload.entry) {
       for (const change of entry.changes) {
@@ -170,31 +223,39 @@ export class WhatsAppService {
 
   // Process incoming message
   private async processIncomingMessage(message: any, userId: string): Promise<void> {
-    const contactId = await this.getOrCreateContact(message.from, userId)
+    try {
+      const contactId = await this.getOrCreateContact(message.from, userId)
 
-    const newMessage: Omit<Message, "id" | "timestamp"> = {
-      contactId,
-      userId,
-      content: message.text.body,
-      type: "incoming",
-      status: "read",
+      const newMessage: Omit<Message, "id" | "timestamp"> = {
+        contactId,
+        userId,
+        content: message.text.body,
+        type: "incoming",
+        status: "read",
+      }
+
+      const savedMessage = await db.createMessage(newMessage)
+      const contact = await db.getContactById(contactId)
+
+      if (contact) {
+        // Process auto-responses
+        await autoResponseEngine.processIncomingMessage(savedMessage, contact)
+      }
+
+      console.log("[WhatsApp] Incoming message processed:", {
+        from: message.from,
+        content: message.text.body,
+      })
+    } catch (error) {
+      console.error("[WhatsApp] Error processing incoming message:", error)
     }
-
-    const savedMessage = await db.createMessage(newMessage)
-
-    const contact = await db.getContactById(contactId)
-
-    if (contact) {
-      await autoResponseEngine.processIncomingMessage(savedMessage, contact)
-    }
-
-    console.log("[v0] Incoming message processed:", { from: message.from, content: message.text.body })
   }
 
   // Get or create contact
   private async getOrCreateContact(phone: string, userId: string): Promise<string> {
+    const cleanPhone = phone.replace(/\D/g, "") // Remove non-digits
     const contacts = await db.getContactsByUserId(userId)
-    const existingContact = contacts.find((c) => c.phone === phone)
+    const existingContact = contacts.find((c) => c.phone.replace(/\D/g, "") === cleanPhone)
 
     if (existingContact) {
       return existingContact.id
@@ -203,8 +264,8 @@ export class WhatsAppService {
     // Create new contact
     const newContact = await db.createContact({
       userId,
-      name: `Contato ${phone}`,
-      phone,
+      name: `Contato ${cleanPhone}`,
+      phone: cleanPhone,
       tags: ["novo"],
       status: "active",
     })
@@ -214,45 +275,18 @@ export class WhatsAppService {
 
   // Update message status
   private async updateMessageStatus(messageId: string, status: Message["status"]): Promise<void> {
-    console.log("[v0] Message status updated:", { messageId, status })
-    // In a real implementation, this would update the message in the database
+    console.log("[WhatsApp] Message status updated:", { messageId, status })
+    // In a real implementation, you would update the message status in the database
+    // This requires storing the WhatsApp message ID when creating messages
   }
 
-  // Simulate receiving a message (for demo purposes)
-  async simulateIncomingMessage(from: string, message: string, userId: string): Promise<void> {
-    const webhookPayload: WhatsAppWebhookPayload = {
-      object: "whatsapp_business_account",
-      entry: [
-        {
-          id: "entry_id",
-          changes: [
-            {
-              value: {
-                messaging_product: "whatsapp",
-                metadata: {
-                  display_phone_number: "15551234567",
-                  phone_number_id: this.config?.phoneNumberId || "123456789",
-                },
-                messages: [
-                  {
-                    id: `wamid.${Date.now()}`,
-                    from,
-                    timestamp: Date.now().toString(),
-                    text: { body: message },
-                    type: "text",
-                  },
-                ],
-              },
-              field: "messages",
-            },
-          ],
-        },
-      ],
-    }
-
-    await this.processWebhook(webhookPayload, userId)
+  // Initialize service with environment variables
+  init(): void {
+    this.configure()
   }
 }
 
-// Export WhatsAppService instance
-export const whatsappService = new WhatsAppService()
+// Export WhatsAppService instance and initialize
+export const whatsappService = WhatsAppService.getInstance()
+whatsappService.init()
+
